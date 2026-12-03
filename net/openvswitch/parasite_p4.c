@@ -255,6 +255,30 @@ enum parasite_p4_decision {
  * do not reuse it until both peers are reset.
  */
 static bool parasite_p4_channel_failed;
+static bool parasite_p4_request_pending;
+
+static int parasite_p4_recover_channel(void) {
+	u32 status;
+	if(!parasite_p4_request_pending) {
+		return 0;
+	} 
+
+	status = smp_load_acquire(&shm->status);
+
+	switch(status) {
+	case to_ovs:
+		smp_store_release(&shm->status, none);
+		parasite_p4_request_pending = false;
+		pr_info("Parasite-P4: channel recovered\n");
+		return 0;
+	case to_svsm:
+	case processing:
+		return -EAGAIN;
+	default:
+		WRITE_ONCE(parasite_p4_channel_failed, true);
+		return -EPROTO;
+	}
+}
 
 static int parasite_p4_process_packet(
 	struct sk_buff *skb,
@@ -280,6 +304,12 @@ static int parasite_p4_process_packet(
 		return -ESHUTDOWN;
 	}
 
+	/*
+	 * Recover a previously timed-out request.
+	 */
+	ret = parasite_p4_recover_channel();
+	if(ret) return ret;
+
 	/* 
 	 * The shared memory slot must be idle.
 	 */
@@ -291,6 +321,7 @@ static int parasite_p4_process_packet(
 	/*
 	 * Copy the packet int shared memory.
 	 */
+	parasite_p4_request_pending = true;
 	ret = parasite_p4_write_packet(skb, 0);
 	if(ret) {
 		return ret;
@@ -346,7 +377,6 @@ static int parasite_p4_process_packet(
 		if(time_after_eq(jiffies, deadline)) {
 			pr_err("Parasite-P4: timeout: status=%u, current_status=%u\n",
 					status, smp_load_acquire(&shm->status));
-			WRITE_ONCE(parasite_p4_channel_failed, true);
 			return -ETIMEDOUT;
 		}
 		
@@ -377,7 +407,7 @@ static int parasite_p4_thread(void *data) {
 		ret = parasite_p4_process_packet(req->skb, &result);
 
 		if(ret) {
-			if(ret != -ESHUTDOWN) {
+			if(ret != -ESHUTDOWN && ret != -EAGAIN && ret != -ETIMEDOUT) {
 				pr_warn_ratelimited(
 					"Parasite-P4: processing failed: %d\n", ret);
 			}
