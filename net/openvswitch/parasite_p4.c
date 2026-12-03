@@ -190,10 +190,6 @@ static struct parasite_p4_pending *parasite_p4_dequeue(void) {
 	return req;
 }
 
-#define PARASITE_P4_PACKET_MAX \
-	((PARASITE_P4_SHM_SIZE - \
-	  offsetof(struct parasite_p4_shm, packets)) / \
-	  PARASITE_P4_PACKET_SIZE)
 static int parasite_p4_write_packet(struct sk_buff *skb, int index) {
 	size_t len;
 	int ret = 0;
@@ -201,7 +197,7 @@ static int parasite_p4_write_packet(struct sk_buff *skb, int index) {
 		return -ENODEV;
 	}
 
-	if(index >= PARASITE_P4_PACKET_MAX) {
+	if(index >= PARASITE_P4_BATCH_MAX) {
 		return -EINVAL;
 	}
 
@@ -352,6 +348,7 @@ static int parasite_p4_process_batch(
 		}
 		shm->results[i] = PARASITE_P4_DENY;
 	}
+	shm->packet_count = count;
 	parasite_p4_request_pending = true;
 
 	/*
