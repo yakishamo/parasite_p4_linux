@@ -148,6 +148,28 @@ static int parasite_p4_enqueue(
 	return 0;
 }
 
+static unsigned int parasite_p4_dequeue_batch(
+	struct parasite_p4_pending **reqs,
+	unsigned int max_count)
+{
+	unsigned long flags;
+	unsigned int count = 0;
+	struct parasite_p4_pending *req;
+
+	spin_lock_irqsave(&pending_lock, flags);
+
+	while(count < max_count && !list_empty(&pending_queue)) {
+		req = list_first_entry(&pending_queue, struct parasite_p4_pending, list);
+		list_del_init(&req->list);
+		pending_qlen--;
+
+		reqs[count++] = req;
+	}
+	spin_unlock_irqrestore(&pending_lock, flags);
+
+	return count;
+}
+
 static struct parasite_p4_pending *parasite_p4_dequeue(void) {
 	struct parasite_p4_pending *req = NULL;
 	unsigned long flags;
@@ -282,18 +304,15 @@ static int parasite_p4_recover_channel(void) {
 	}
 }
 
-static int parasite_p4_process_packet(
-	struct sk_buff *skb,
-	u64 *result)
+static int parasite_p4_process_batch(
+	struct parasite_p4_pending **reqs,
+	unsigned int count,
+	u64 *results)
 {
 	unsigned long deadline;
 	u32 status;
 	int ret;
-
-	if(!skb || !result) {
-		return -EINVAL;
-	}
-
+	
 	if(!shm) {
 		return -ENODEV;
 	}
@@ -319,13 +338,19 @@ static int parasite_p4_process_packet(
 	if(status != none){
 		return -EBUSY;
 	}
+	if(!count || count > PARASITE_P4_BATCH_MAX) {
+		return -EINVAL;
+	}
 
 	/*
 	 * Copy the packet int shared memory.
 	 */
-	ret = parasite_p4_write_packet(skb, 0);
-	if(ret) {
-		return ret;
+	for(int i = 0; i < count; i++) {
+		ret = parasite_p4_write_packet(reqs[i]->skb, i);
+		if(ret) {
+			return ret;
+		}
+		shm->results[i] = PARASITE_P4_DENY;
 	}
 	parasite_p4_request_pending = true;
 
@@ -347,16 +372,9 @@ static int parasite_p4_process_packet(
 		}
 		status = smp_load_acquire(&shm->status);
 		if(status == to_ovs) {
-			/*
-			 * The acquire load ensures that
-			 * SVSM's result is observed after
-			 * its release store to status.
-			 */
-			*result = get_unaligned(&shm->results[0]);
-
-			/*
-			 * Acknowledge completion.
-			 */
+			for(int i = 0; i < count; i++) {
+				results[i] = READ_ONCE(shm->results[i]);
+			}
 			smp_store_release(&shm->status, none);
 			parasite_p4_request_pending = false;
 			return 0;
@@ -391,8 +409,10 @@ static int parasite_p4_process_packet(
 }
 
 static int parasite_p4_thread(void *data) {
-	struct parasite_p4_pending *req;
-	u64 result;
+	struct parasite_p4_pending *reqs[PARASITE_P4_BATCH_MAX];
+	u64 results[PARASITE_P4_BATCH_MAX];
+	unsigned int count;
+	unsigned int i;
 	int ret;
 
 	while(!kthread_should_stop()) {
@@ -402,28 +422,28 @@ static int parasite_p4_thread(void *data) {
 			break;
 		}
 
-		req = parasite_p4_dequeue();
-		if(!req) {
+		count = parasite_p4_dequeue_batch(reqs, PARASITE_P4_BATCH_MAX);
+		if(!count) {
 			continue;
 		}
 
-		ret = parasite_p4_process_packet(req->skb, &result);
+		ret = parasite_p4_process_batch(reqs, count, results);
 
 		if(ret) {
 			if(ret != -ESHUTDOWN && ret != -EAGAIN && ret != -ETIMEDOUT) {
-				pr_warn_ratelimited(
-					"Parasite-P4: processing failed: %d\n", ret);
-			}
-		} else if(result == PARASITE_P4_ALLOW &&
-				!kthread_should_stop()) {
-			ret = ovs_parasite_resume(req);
-			if(ret) {
-				pr_warn_ratelimited(
-					"Parasite_P4: resume failed: %d\n",ret);
+				pr_warn_ratelimited("Parasite-P4: processing failed: %d\n", ret);
 			}
 		}
-
-		parasite_p4_pending_free(req);
+		for(i = 0; i < count; i++) {
+			if(!ret && results[i] == PARASITE_P4_ALLOW && !kthread_should_stop()) {
+				int resume_ret;
+				resume_ret = ovs_parasite_resume(reqs[i]);
+				if(resume_ret) {
+					pr_warn_ratelimited("Parasite:P4: resume failed: %d\n", resume_ret);
+				}
+			}
+			parasite_p4_pending_free(reqs[i]);
+		}
 	}
 	return 0;
 }
