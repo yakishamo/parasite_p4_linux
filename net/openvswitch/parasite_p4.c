@@ -43,6 +43,7 @@ static bool pending_stopping;
 #define PARASITE_P4_SHM_PATH "/dev/shm/ivshmem_p4"
 #define PARASITE_P4_SHM_SIZE (2UL * 1024 * 1024)
 #define PARASITE_P4_PACKET_SIZE 256
+#define PARASITE_P4_BATCH_MAX 15
 
 enum parasite_p4_shm_status {
 	none,
@@ -53,8 +54,9 @@ enum parasite_p4_shm_status {
 
 struct parasite_p4_shm {
 	enum parasite_p4_shm_status status;
-	u64 result;
-	u8 packets[][PARASITE_P4_PACKET_SIZE];
+	u32 packet_count;
+	u64 results[PARASITE_P4_BATCH_MAX];
+	u8 packets[PARASITE_P4_BATCH_MAX][PARASITE_P4_PACKET_SIZE];
 } __attribute__((packed));
 
 static struct file *shm_file;
@@ -321,11 +323,11 @@ static int parasite_p4_process_packet(
 	/*
 	 * Copy the packet int shared memory.
 	 */
-	parasite_p4_request_pending = true;
 	ret = parasite_p4_write_packet(skb, 0);
 	if(ret) {
 		return ret;
 	}
+	parasite_p4_request_pending = true;
 
 	/*
 	 * Make packet data visible before publishing
@@ -350,12 +352,13 @@ static int parasite_p4_process_packet(
 			 * SVSM's result is observed after
 			 * its release store to status.
 			 */
-			*result = get_unaligned(&shm->result);
+			*result = get_unaligned(&shm->results[0]);
 
 			/*
 			 * Acknowledge completion.
 			 */
 			smp_store_release(&shm->status, none);
+			parasite_p4_request_pending = false;
 			return 0;
 		}
 
