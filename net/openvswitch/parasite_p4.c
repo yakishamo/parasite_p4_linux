@@ -43,7 +43,7 @@ static bool pending_stopping;
 #define PARASITE_P4_SHM_PATH "/dev/shm/ivshmem_p4"
 #define PARASITE_P4_SHM_SIZE (2UL * 1024 * 1024)
 #define PARASITE_P4_PACKET_SIZE 256
-#define PARASITE_P4_BATCH_MAX 15
+#define PARASITE_P4_BATCH_MAX 32
 
 enum parasite_p4_shm_status {
 	none,
