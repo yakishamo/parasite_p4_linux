@@ -62,11 +62,14 @@ struct parasite_p4_packet {
 };
 
 struct parasite_p4_shm {
-	enum parasite_p4_shm_status status;
+	u32 status; // enum parasite_p4_shm_status
 	u32 packet_count;
 	u64 results[PARASITE_P4_BATCH_MAX];
 	struct parasite_p4_packet packets[PARASITE_P4_BATCH_MAX];
 };
+static_assert(sizeof(struct parasite_p4_packet) == 2056);
+static_assert(offsetof(struct parasite_p4_shm, packets) == 264);
+static_assert(sizeof(struct parasite_p4_shm) == 66056);
 
 static struct file *shm_file;
 static struct page **shm_pages;
@@ -75,27 +78,6 @@ static struct parasite_p4_shm *shm;
 
 static DECLARE_WAIT_QUEUE_HEAD(packet_waitq);
 static struct task_struct *packet_thread;
-
-static int copy_packet_to_shm(struct sk_buff *skb, unsigned int index) {
-	struct parasite_p4_packet *packet;
-	if(index >= PARASITE_P4_BATCH_MAX) {
-		return -EINVAL;
-	}
-
-	if(skb->len > PARASITE_P4_PACKET_SIZE) {
-		return -EMSGSIZE;
-	}
-
-	packet = &shm->packets[index];
-
-	if(skb_copy_bits(skb, 0, packet->data, skb->len)) {
-		return -EFAULT;
-	}
-
-	packet->len = skb->len;
-
-	return 0;
-}
 
 static void parasite_p4_pending_free(struct parasite_p4_pending *req) {
 	if(!req) {
@@ -147,7 +129,9 @@ static int parasite_p4_enqueue(
 	INIT_LIST_HEAD(&req->list);
 
 	req->mode = mode;
-	req->key = *key;
+	if(key) {
+		req->key = *key;
+	}
 	req->dp_ifindex = local->dev->ifindex;
 	req->port_no = vport->port_no;
 	req->port_generation = vport->parasite_generation;
@@ -330,6 +314,7 @@ static int parasite_p4_recover_channel(void) {
 		return 0;
 	case to_svsm:
 	case processing:
+	case to_proxy:
 		return -EAGAIN;
 	default:
 		WRITE_ONCE(parasite_p4_channel_failed, true);
@@ -379,7 +364,7 @@ static int parasite_p4_process_batch(
 	 * Copy the packet int shared memory.
 	 */
 	for(int i = 0; i < count; i++) {
-		ret = parasite_p4_write_packet(*reqs, i);
+		ret = parasite_p4_write_packet(reqs[i], i);
 		if(ret) {
 			return ret;
 		}
@@ -419,7 +404,8 @@ static int parasite_p4_process_batch(
 		 * are valid while waiting.
 		 */
 		if(status != to_svsm &&
-				status != processing) {
+				status != processing && 
+				status != to_proxy) {
 			WRITE_ONCE(
 					parasite_p4_channel_failed, true);
 			return -EPROTO;
