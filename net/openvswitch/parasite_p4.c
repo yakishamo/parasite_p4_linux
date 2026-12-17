@@ -11,6 +11,7 @@
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/string.h>
+#include <linux/if_ether.h>
 #include <asm/unaligned.h>
 #include <net/dst.h> 
 
@@ -26,6 +27,7 @@ struct parasite_p4_pending {
 	struct list_head list;
 
 	struct sk_buff *skb;
+	enum parasite_p4_mode mode;
 	struct sw_flow_key key;
 
 	struct net *net;
@@ -42,7 +44,7 @@ static bool pending_stopping;
 
 #define PARASITE_P4_SHM_PATH "/dev/shm/ivshmem_p4"
 #define PARASITE_P4_SHM_SIZE (2UL * 1024 * 1024)
-#define PARASITE_P4_PACKET_SIZE 256
+#define PARASITE_P4_PACKET_SIZE 2048
 #define PARASITE_P4_BATCH_MAX 32
 
 enum parasite_p4_shm_status {
@@ -50,14 +52,21 @@ enum parasite_p4_shm_status {
 	to_svsm,
 	processing,
 	to_ovs,
+	to_proxy,
+};
+
+struct parasite_p4_packet {
+	u32 len;
+	u32 mode;
+	u8 data[PARASITE_P4_PACKET_SIZE];
 };
 
 struct parasite_p4_shm {
 	enum parasite_p4_shm_status status;
 	u32 packet_count;
 	u64 results[PARASITE_P4_BATCH_MAX];
-	u8 packets[PARASITE_P4_BATCH_MAX][PARASITE_P4_PACKET_SIZE];
-} __attribute__((packed));
+	struct parasite_p4_packet packets[PARASITE_P4_BATCH_MAX];
+};
 
 static struct file *shm_file;
 static struct page **shm_pages;
@@ -66,6 +75,27 @@ static struct parasite_p4_shm *shm;
 
 static DECLARE_WAIT_QUEUE_HEAD(packet_waitq);
 static struct task_struct *packet_thread;
+
+static int copy_packet_to_shm(struct sk_buff *skb, unsigned int index) {
+	struct parasite_p4_packet *packet;
+	if(index >= PARASITE_P4_BATCH_MAX) {
+		return -EINVAL;
+	}
+
+	if(skb->len > PARASITE_P4_PACKET_SIZE) {
+		return -EMSGSIZE;
+	}
+
+	packet = &shm->packets[index];
+
+	if(skb_copy_bits(skb, 0, packet->data, skb->len)) {
+		return -EFAULT;
+	}
+
+	packet->len = skb->len;
+
+	return 0;
+}
 
 static void parasite_p4_pending_free(struct parasite_p4_pending *req) {
 	if(!req) {
@@ -90,7 +120,8 @@ static void parasite_p4_pending_free(struct parasite_p4_pending *req) {
 static int parasite_p4_enqueue(
 	struct sk_buff *skb,
 	const struct sw_flow_key *key,
-	struct vport *vport)
+	struct vport *vport,
+	enum parasite_p4_mode mode)
 {
 	struct parasite_p4_pending *req;
 	struct vport *local;
@@ -115,6 +146,7 @@ static int parasite_p4_enqueue(
 
 	INIT_LIST_HEAD(&req->list);
 
+	req->mode = mode;
 	req->key = *key;
 	req->dp_ifindex = local->dev->ifindex;
 	req->port_no = vport->port_no;
@@ -190,25 +222,30 @@ static struct parasite_p4_pending *parasite_p4_dequeue(void) {
 	return req;
 }
 
-static int parasite_p4_write_packet(struct sk_buff *skb, int index) {
-	size_t len;
+static int parasite_p4_write_packet(struct parasite_p4_pending *req, int index) {
 	int ret = 0;
+	struct sk_buff *skb = req->skb;
+	struct parasite_p4_packet *packet;
+
 	if(!shm){
 		return -ENODEV;
 	}
 
-	if(index >= PARASITE_P4_BATCH_MAX) {
+	if(index < 0 || index >= PARASITE_P4_BATCH_MAX) {
 		return -EINVAL;
 	}
 
-	len = min_t(size_t, skb->len, PARASITE_P4_PACKET_SIZE);
+	if(skb->len < ETH_HLEN || skb->len > PARASITE_P4_PACKET_SIZE) {
+		return -EMSGSIZE;
+	}
 
-	memset(shm->packets[index], 0, PARASITE_P4_PACKET_SIZE);
-	ret = skb_copy_bits(skb, 0, shm->packets[index], len);
-
+	packet = &shm->packets[index];
+	ret = skb_copy_bits(skb, 0, packet->data, skb->len);
 	if(ret) {
 		return ret;
 	}
+	packet->len = skb->len;
+	packet->mode = req->mode;
 
 	return 0;
 }
@@ -342,7 +379,7 @@ static int parasite_p4_process_batch(
 	 * Copy the packet int shared memory.
 	 */
 	for(int i = 0; i < count; i++) {
-		ret = parasite_p4_write_packet(reqs[i]->skb, i);
+		ret = parasite_p4_write_packet(*reqs, i);
 		if(ret) {
 			return ret;
 		}
@@ -432,7 +469,10 @@ static int parasite_p4_thread(void *data) {
 			}
 		}
 		for(i = 0; i < count; i++) {
-			if(!ret && results[i] == PARASITE_P4_ALLOW && !kthread_should_stop()) {
+			if(!ret && 
+					results[i] == PARASITE_P4_ALLOW &&
+					reqs[i]->mode == PARASITE_P4_MODE_RESUME &&
+					!kthread_should_stop()) {
 				int resume_ret;
 				resume_ret = ovs_parasite_resume(reqs[i]);
 				if(resume_ret) {
@@ -566,10 +606,24 @@ parasite_p4_hook(
 { 
 	int err;
 
-	err = parasite_p4_enqueue(skb, key, vport);
+	err = parasite_p4_enqueue(skb, key, vport, PARASITE_P4_MODE_RESUME);
 
 	if(err) {
 		return PARASITE_P4_DROP;
 	}
 	return PARASITE_P4_STOLEN;
+}
+
+enum parasite_p4_result parasite_p4_tx_hook(struct sk_buff *skb, struct vport *vport) {
+	int err;
+	err = parasite_p4_enqueue(skb, NULL, vport, PARASITE_P4_MODE_DIRECT_RX);
+	if(err) {
+		return PARASITE_P4_DROP;
+	}
+
+	return PARASITE_P4_STOLEN;
+}
+
+bool parasite_p4_is_vm_port(const struct vport *vport) {
+	return vport->dev && strcmp(vport->dev->name, "tap-p4") == 0;
 }

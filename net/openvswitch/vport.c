@@ -523,15 +523,18 @@ int ovs_vport_receive(struct vport *vport, struct sk_buff *skb,
 		return error;
 	}
 
-	switch(parasite_p4_hook(skb, vport, &key)) {
-		case PARASITE_P4_STOLEN:
-			return 0;
-		case PARASITE_P4_DROP:
-			kfree_skb(skb);
-			return 0;
-		case PARASITE_P4_PASS:
-		default:
-		break;
+	/* Parasite-P4: packets transmitted from the user VM */
+	if(parasite_p4_is_vm_port(vport)) {
+		switch(parasite_p4_hook(skb, vport, &key)) {
+			case PARASITE_P4_STOLEN:
+				return 0;
+			case PARASITE_P4_DROP:
+				kfree_skb(skb);
+				return 0;
+			case PARASITE_P4_PASS:
+			default:
+			break;
+		}
 	}
 
 	ovs_dp_process_packet(skb, &key);
@@ -591,6 +594,20 @@ void ovs_vport_send(struct vport *vport, struct sk_buff *skb, u8 mac_proto)
 
 	skb->dev = vport->dev;
 	skb_clear_tstamp(skb);
+
+	/* Parasite-P4: direct delivery to the user VM */
+	if (parasite_p4_is_vm_port(vport)) {
+		switch (parasite_p4_tx_hook(skb, vport)) {
+		case PARASITE_P4_STOLEN:
+			return;
+		case PARASITE_P4_DROP:
+			goto drop;
+		case PARASITE_P4_PASS:
+		default:
+			break;
+		}
+	}
+
 	vport->ops->send(skb);
 	return;
 
