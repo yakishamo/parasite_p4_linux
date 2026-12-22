@@ -146,6 +146,7 @@ static int parasite_p4_enqueue(
 	if(pending_stopping) {
 		ret = -ESHUTDOWN;
 	} else if(pending_qlen >= PARASITE_P4_QUEUE_MAX) {
+		pr_warn_ratelimited("Parasite-P4: The queue has reached its maximum capacity.");
 		ret = -ENOBUFS;
 	} else {
 		req->skb = skb;
@@ -220,6 +221,7 @@ static int parasite_p4_write_packet(struct parasite_p4_pending *req, int index) 
 	}
 
 	if(skb->len < ETH_HLEN || skb->len > PARASITE_P4_PACKET_SIZE) {
+		pr_warn_ratelimited("Parasite-P4: The Packet size exceeds 2048B.");
 		return -EMSGSIZE;
 	}
 
@@ -330,6 +332,8 @@ static int parasite_p4_process_batch(
 	unsigned long deadline;
 	u32 status;
 	int ret;
+	unsigned int shmem_index = 0;
+	unsigned int index_map[PARASITE_P4_BATCH_MAX];
 	
 	if(!shm) {
 		return -ENODEV;
@@ -364,13 +368,18 @@ static int parasite_p4_process_batch(
 	 * Copy the packet int shared memory.
 	 */
 	for(int i = 0; i < count; i++) {
-		ret = parasite_p4_write_packet(reqs[i], i);
-		if(ret) {
+		results[i] = PARASITE_P4_DENY;
+		ret = parasite_p4_write_packet(reqs[i], shmem_index);
+		if(ret == 0) {
+			shm->results[shmem_index] = PARASITE_P4_DENY;
+			index_map[shmem_index] = i;
+			shmem_index++;
+		} else if(ret != EMSGSIZE && ret != EFAULT) {
 			return ret;
 		}
-		shm->results[i] = PARASITE_P4_DENY;
 	}
-	shm->packet_count = count;
+
+	shm->packet_count = shmem_index;
 	parasite_p4_request_pending = true;
 
 	/*
@@ -391,8 +400,8 @@ static int parasite_p4_process_batch(
 		}
 		status = smp_load_acquire(&shm->status);
 		if(status == to_ovs) {
-			for(int i = 0; i < count; i++) {
-				results[i] = READ_ONCE(shm->results[i]);
+			for(int i = 0; i < shmem_index; i++) {
+				results[index_map[i]] = READ_ONCE(shm->results[i]);
 			}
 			smp_store_release(&shm->status, none);
 			parasite_p4_request_pending = false;
@@ -403,11 +412,8 @@ static int parasite_p4_process_batch(
 		 * Only these intermediate status
 		 * are valid while waiting.
 		 */
-		if(status != to_svsm &&
-				status != processing && 
-				status != to_proxy) {
-			WRITE_ONCE(
-					parasite_p4_channel_failed, true);
+		if(status != to_svsm && status != processing &&  status != to_proxy) {
+			WRITE_ONCE(parasite_p4_channel_failed, true);
 			return -EPROTO;
 		}
 
@@ -455,15 +461,14 @@ static int parasite_p4_thread(void *data) {
 			}
 		}
 		for(i = 0; i < count; i++) {
-			if(!ret && 
-					results[i] == PARASITE_P4_ALLOW &&
-					reqs[i]->mode == PARASITE_P4_MODE_RESUME &&
-					!kthread_should_stop()) {
+			if(!ret && results[i] == PARASITE_P4_ALLOW && reqs[i]->mode == PARASITE_P4_MODE_RESUME && !kthread_should_stop()) {
 				int resume_ret;
 				resume_ret = ovs_parasite_resume(reqs[i]);
 				if(resume_ret) {
-					pr_warn_ratelimited("Parasite:P4: resume failed: %d\n", resume_ret);
+					pr_warn_ratelimited("Parasite-P4: resume failed: %d\n", resume_ret);
 				}
+			} else if (!ret && results[i] == PARASITE_P4_DENY) {
+				pr_warn_ratelimited("Parasite-P4: This packet was rejected by P4\n");
 			}
 			parasite_p4_pending_free(reqs[i]);
 		}
